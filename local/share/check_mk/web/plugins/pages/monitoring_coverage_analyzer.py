@@ -182,11 +182,15 @@ _RERUN_SPINNER_CSS = """<style>
 @keyframes mca_spin { to { transform: rotate(360deg); } }
 </style>"""
 
-_RERUN_ONSUBMIT_JS = (
-    "var b=this.querySelector('input[name=_analyze]');"
-    "if(b){if(b.disabled){return false;}"
-    "var h=document.createElement('input');h.type='hidden';h.name='_analyze';"
-    "h.value=b.value;this.appendChild(h);b.disabled=true;}"
+# onclick of the "Re-run analysis" button (this = button). Checkmk 3.0 dropped
+# begin_form(onsubmit=...), so the double-submit guard lives on the button.
+# The button is disabled only after the click has started the submission,
+# so its value (_analyze) is still sent.
+_RERUN_ONCLICK_JS = (
+    "var b=this,f=b.form;"
+    "if(f.getAttribute('data-mca-busy')){return false;}"
+    "f.setAttribute('data-mca-busy','1');"
+    "setTimeout(function(){b.disabled=true;},0);"
     "var r=document.getElementById('mca_running');if(r){r.style.display='inline';}"
     "return true;"
 )
@@ -610,6 +614,25 @@ class _AgentSections(NamedTuple):
     # Remote site unreachable/not logged in - the analysis
     # of the host is incomplete (not just "no agent data").
     site_error: bool = False
+    # The agent output of THIS host did not arrive within
+    # _AGENT_OUTPUT_TIMEOUT - analysis of this host incomplete, the
+    # other hosts (also of the same remote site) are not affected.
+    timed_out: bool = False
+
+
+def _is_read_timeout(exc: BaseException) -> bool:
+    """Read timeout of a remote automation call: the remote site accepted
+    the request but did not answer in time - host specific (e.g. one slow
+    data source), not a site problem. Connect timeouts stay site errors.
+    The GUI may wrap the requests exception, hence also the text check."""
+    try:
+        from requests.exceptions import ReadTimeout
+
+        if isinstance(exc, ReadTimeout):
+            return True
+    except ImportError:  # pragma: no cover - requests ships with Checkmk
+        pass
+    return "read timed out" in str(exc).lower()
 
 
 def _parse_piggyback_sections(raw_text: str) -> dict[str, frozenset[str]]:
@@ -682,7 +705,9 @@ def _automation_agent_sections(host_name: str) -> _AgentSections:
             check=False,
         )
     except subprocess.TimeoutExpired:
-        return _AgentSections({}, SRC_AUTOMATION, f"timeout after {_AGENT_OUTPUT_TIMEOUT}s")
+        return _AgentSections(
+            {}, SRC_AUTOMATION, f"timeout after {_AGENT_OUTPUT_TIMEOUT}s", timed_out=True
+        )
     except OSError as exc:
         return _AgentSections({}, SRC_AUTOMATION, f"cannot run cmk-automation-client: {exc}")
     try:
@@ -779,7 +804,9 @@ def _collect_agent_sections(
     (example with 46 hosts: serial 23 s, 4 workers 8 s, 8 workers no
     further gain). Hosts on remote sites via
     remote automation; if a site is unreachable, the remaining hosts of
-    that site get the same error without another attempt."""
+    that site get the same error without another attempt. A read timeout
+    (site reachable, but this host's data too slow) only affects the
+    host itself."""
     host_sites = host_sites or {}
     remote_configs: dict[str, tuple[object | None, str | None]] = {}
     site_errors: dict[str, str] = {}
@@ -802,6 +829,14 @@ def _collect_agent_sections(
         try:
             return _remote_agent_sections(host_name, automation_config)
         except Exception as exc:
+            if _is_read_timeout(exc):
+                # One slow host must not mark all hosts of the site as
+                # unavailable - no entry in site_errors.
+                return _AgentSections(
+                    {}, SRC_REMOTE_AUTOMATION,
+                    f"site {site_id!r}: no answer within {_AGENT_OUTPUT_TIMEOUT}s ({exc})",
+                    timed_out=True,
+                )
             # Connection/auth/HTTP errors affect the whole site
             # (host errors come back as success=False).
             message = f"site {site_id!r}: {exc}"
@@ -1867,6 +1902,19 @@ def _analyze_host(
                 "(Setup > Distributed monitoring) and that the remote site is reachable."
             ),
         })
+    elif agent_sections.timed_out:
+        remote = agent_sections.source == SRC_REMOTE_AUTOMATION
+        items.append({
+            "kind": "open", "token": "agent_output_timeout",
+            "title": _("Agent output from remote site") if remote else _("Agent output"),
+            "plugins": [], "evidence": [str(agent_sections.error)],
+            "state": _("timeout, analysis incomplete"),
+            "hint": _(
+                "The agent output of this host was not delivered within %ds. Check "
+                "the data sources of this host on the responsible site, e.g. as "
+                "site user: cmk-automation-client get-agent-output <host> agent @cached"
+            ) % _AGENT_OUTPUT_TIMEOUT,
+        })
     # Monitored checks the rules file does not know (e.g. from an MKP):
     # listed under "Already monitored" and counted like curated ones.
     for family, plugins in sorted((generic_monitored or {}).items()):
@@ -2800,11 +2848,10 @@ class PageMonitoringCoverageAnalyzer(Page):
 
         # Visible feedback while the re-run is in progress - the
         # analysis is synchronous (page only responds after the run, approx.
-        # 10-15 s for a few dozen hosts). On submit: disable the button (no
-        # double click), show spinner + text. A disabled submit button is
-        # NOT sent along, therefore "_analyze" is added as a hidden input.
+        # 10-15 s for a few dozen hosts). On click: disable the button (no
+        # double click), show spinner + text (see _RERUN_ONCLICK_JS).
         html.write_html(HTML.without_escaping(_RERUN_SPINNER_CSS))
-        html.begin_form("analyze", method="GET", onsubmit=_RERUN_ONSUBMIT_JS)
+        html.begin_form("analyze", method="GET")
         html.help(
             _(
                 "This page shows a cached analysis of the hosts monitored "
@@ -2829,7 +2876,15 @@ class PageMonitoringCoverageAnalyzer(Page):
         # start, but explicitly a new run.
         may_rerun = _may_rerun()
         if may_rerun:
-            html.button("_analyze", _("Re-run analysis"), cssclass="hot")
+            # Same markup as html.button(), which offers no onclick.
+            html.input(
+                "_analyze", "submit",
+                id_="_analyze",
+                class_=["button", "hot"],
+                value=_("Re-run analysis"),
+                onclick=_RERUN_ONCLICK_JS,
+            )
+            html.form_has_submit_button = True
             html.open_span(id_="mca_running", style="display:none")
             html.open_span(class_="mca_spinner")
             html.close_span()

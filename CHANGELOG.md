@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.0.2
+
+- Fix a whole remote site being reported as "Agent output from remote site:
+  unavailable ... Read timed out" when a single host takes longer than 60 s
+  to deliver its agent output. The read timeout now only affects that host:
+  it is shown as "timeout, analysis incomplete" with a hint on how to check
+  it manually, while all other hosts of the site are analyzed normally.
+  Connection errors still mark the whole site as unavailable.
+- Fix the analysis page failing on newer Checkmk 3.0 builds, whose
+  `begin_form()` no longer accepts `onsubmit`: the double-click guard and
+  the progress indicator of "Re-run analysis" are now attached to the
+  button itself.
+
 ## 1.0.1
 
 - Fix "'HTMLGenerator' object has no attribute 'javascript'" on Checkmk 3.0:
