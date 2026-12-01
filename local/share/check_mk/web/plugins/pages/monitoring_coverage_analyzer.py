@@ -182,18 +182,24 @@ _RERUN_SPINNER_CSS = """<style>
 @keyframes mca_spin { to { transform: rotate(360deg); } }
 </style>"""
 
-# onclick of the "Re-run analysis" button (this = button). Checkmk 3.0 dropped
-# begin_form(onsubmit=...), so the double-submit guard lives on the button.
-# The button is disabled only after the click has started the submission,
-# so its value (_analyze) is still sent.
-_RERUN_ONCLICK_JS = (
-    "var b=this,f=b.form;"
-    "if(f.getAttribute('data-mca-busy')){return false;}"
-    "f.setAttribute('data-mca-busy','1');"
-    "setTimeout(function(){b.disabled=true;},0);"
-    "var r=document.getElementById('mca_running');if(r){r.style.display='inline';}"
-    "return true;"
-)
+# Page behaviour (search-as-you-type, sortable headers, detail toggle,
+# re-run guard) lives in an external JS file wired up via data-mca-*
+# attributes: Checkmk 3.0 rejects inline on* handlers when rendering and
+# targets a CSP of script-src 'self'. Apache serves
+# local/share/check_mk/web/htdocs as check_mk/local/ (2.5 and 3.0).
+_JS_FILE = "js/monitoring_coverage_analyzer.js"
+
+
+def _include_page_js() -> None:
+    omd_root = os.environ.get("OMD_ROOT", "")
+    try:
+        # mtime as cache buster, so an updated MKP is picked up at once
+        stamp = int(os.stat(
+            os.path.join(omd_root, "local/share/check_mk/web/htdocs", _JS_FILE)
+        ).st_mtime)
+    except OSError:
+        stamp = 0
+    html.javascript_file(f"local/{_JS_FILE}?v={stamp}")
 
 
 # ---------------------------------------------------------------------------
@@ -2593,9 +2599,8 @@ def _show_search_form() -> None:
         '<form method="GET" action="monitoring_coverage_analyzer.py" style="margin:6px 0">'
     ))
     # Rendered by hand instead of html.text_input(): after filtering the field
-    # needs autofocus with the cursor at the end (onfocus), and text_input()
-    # offers neither. Checkmk 3.0 dropped html.javascript(), so no inline
-    # <script> block for this; size/style match text_input(size=40).
+    # needs autofocus with the cursor at the end, and text_input() offers
+    # no extra attributes. size/style match text_input(size=40).
     html.input(
         "search", "text",
         id_="mca_search",
@@ -2609,12 +2614,8 @@ def _show_search_form() -> None:
             "regular expressions are allowed."
         ),
         autofocus="" if request.has_var("search") else None,
-        onfocus="var n=this.value.length;this.setSelectionRange(n,n);",
-        oninput=(
-            "clearTimeout(window.mca_search_timer);"
-            "var f=this.form;"
-            "window.mca_search_timer=setTimeout(function(){f.submit();},600);"
-        ),
+        # Behaviour in the external JS file (see _include_page_js)
+        **{"data-mca-autosubmit": "1", "data-mca-caret-end": "1"},
     )
     html.write_text(" ")
     html.write_html(HTML.without_escaping('<input type="submit" class="button" value="')
@@ -2681,7 +2682,7 @@ def _sortable_th(title: str, column: str, style: str | None = None) -> None:
     )
     html.open_th(
         class_=["sort"],
-        onclick=f"location.href={json.dumps(url)}",
+        **{"data-mca-href": url},
         title=_("Sort by %s") % title,
         style=style,
     )
@@ -2849,8 +2850,9 @@ class PageMonitoringCoverageAnalyzer(Page):
         # Visible feedback while the re-run is in progress - the
         # analysis is synchronous (page only responds after the run, approx.
         # 10-15 s for a few dozen hosts). On click: disable the button (no
-        # double click), show spinner + text (see _RERUN_ONCLICK_JS).
+        # double click), show spinner + text (see the external JS file).
         html.write_html(HTML.without_escaping(_RERUN_SPINNER_CSS))
+        _include_page_js()
         html.begin_form("analyze", method="GET")
         html.help(
             _(
@@ -2876,13 +2878,14 @@ class PageMonitoringCoverageAnalyzer(Page):
         # start, but explicitly a new run.
         may_rerun = _may_rerun()
         if may_rerun:
-            # Same markup as html.button(), which offers no onclick.
+            # Same markup as html.button(), plus the hook for the
+            # double-submit guard in the external JS file.
             html.input(
                 "_analyze", "submit",
                 id_="_analyze",
                 class_=["button", "hot"],
                 value=_("Re-run analysis"),
-                onclick=_RERUN_ONCLICK_JS,
+                **{"data-mca-rerun": "1"},
             )
             html.form_has_submit_button = True
             html.open_span(id_="mca_running", style="display:none")
@@ -3092,25 +3095,15 @@ class PageMonitoringCoverageAnalyzer(Page):
             row_id = f"mca_detail_{idx}"
             html.open_tr(class_="even0" if idx % 2 == 0 else "odd0")
             html.open_td()
-            # Plain onclick + style.display toggling, without external
-            # JS libraries: the arrow rotates via CSS transform and the
-            # detail row is shown/hidden via style.display.
+            # The detail row is shown/hidden by the external JS file
+            # (data-mca-toggle = id of the row); href="#" instead of
+            # javascript:, which a strict CSP blocks as well.
             html.write_html(
                 html.render_a(
                     "\u25b6",
-                    href="javascript:void(0)",
-                    onclick=(
-                        f"var d=document.getElementById('{row_id}');"
-                        "var t=this;"
-                        "if(d.style.display==='none'||d.style.display===''){"
-                        "d.style.display='table-row';"
-                        "t.innerHTML='\\u25bc';"
-                        "}else{"
-                        "d.style.display='none';"
-                        "t.innerHTML='\\u25b6';"
-                        "}"
-                    ),
+                    href="#",
                     title=_("Show / hide subsystem detail"),
+                    **{"data-mca-toggle": row_id},
                 )
             )
             html.close_td()

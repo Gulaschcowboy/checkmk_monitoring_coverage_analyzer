@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Fix the analysis page crashing on current Checkmk 3.0 daily builds, which
+  reject inline event handlers (`onclick`, `oninput`, ...). All page
+  interaction now lives in an external JavaScript file bound via `data-*`
+  attributes, so the page also works under a strict Content Security Policy.
+  Behaviour on Checkmk 2.5 is unchanged.
+
 ## 1.0.2
 
 - Fix a whole remote site being reported as "Agent output from remote site:
